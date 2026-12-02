@@ -307,6 +307,12 @@ def incident_sample_parts(samples):
     context_n = len(samples) // 2
     return samples[:context_n], samples[context_n:]
 
+def incident_complete(samples):
+    # Fresh transient candidates are saved with partial context that fills in later;
+    # median/peak maths need the full window, so treat short samples as "still filling".
+    before, after = incident_sample_parts(samples)
+    return len(before) >= INCIDENT_CONTEXT_N and len(after) >= INCIDENT_CONTEXT_N
+
 def incident_baseline(before, column):
     return median(point[column] for point in before)
 
@@ -417,8 +423,12 @@ def detect_logged_incidents():
         existing_times.append(event_ts)
 
 def classify_incident(incident, incidents):
+    if not incident_complete(incident["samples"]):
+        return {"label": None, "votes": 0, "neighbors": [],
+                "reason": "Context still filling"}
     training = [item for item in incidents
-                if item["label"] in INCIDENT_LABELS and item["id"] != incident["id"]]
+                if item["label"] in INCIDENT_LABELS and item["id"] != incident["id"]
+                and incident_complete(item["samples"])]
     if len(training) < 4:
         return {"label": None, "votes": 0, "neighbors": [],
                 "reason": "Needs at least four labeled examples"}
@@ -520,7 +530,8 @@ def incident_page(message=""):
             "<td>%s</td></tr>" % (
                 datetime.fromtimestamp(item["ts"]).strftime("%Y-%m-%d %H:%M"),
                 escape(item["reason"] or "Manual / earlier log"),
-                escape(incident_metrics(item["samples"])),
+                escape(incident_metrics(item["samples"]) if incident_complete(item["samples"])
+                       else "Context still filling"),
                 before, after, item["id"], "".join(options), predicted))
     message_html = '<p class="message">%s</p>' % escape(message) if message else ""
     table_rows = "".join(rows) or '<tr><td colspan="7">No incidents recorded yet.</td></tr>'
@@ -872,6 +883,28 @@ def cpu_temp():
     except Exception:
         return "N/A"
 
+def cpu_load():
+    # 1-minute load average as a percent of cores (instant, no sampling delay).
+    try:
+        load1 = os.getloadavg()[0]
+        cores = os.cpu_count() or 1
+        return f"{load1:.2f} ({load1 / cores * 100:.0f}%)"
+    except Exception:
+        return "N/A"
+
+def ram_used():
+    try:
+        info = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                key, _, rest = line.partition(":")
+                info[key] = int(rest.split()[0])      # value in kB
+        total = info["MemTotal"]
+        used = total - info["MemAvailable"]
+        return f"{used / 1024:.0f}/{total / 1024:.0f} MB ({used / total * 100:.0f}%)"
+    except Exception:
+        return "N/A"
+
 # ---------------- charts ----------------
 def segments(pp, gap):
     segs, cur = [], []
@@ -1077,7 +1110,7 @@ svg.chart{touch-action:pan-y;-webkit-user-select:none;user-select:none}
 <a href="/incidents">Incident log</a>
 <span class="hint">click a coloured value to hide / show its line &nbsp;·&nbsp; hover or tap any dot for details &nbsp;·&nbsp; ● measured &nbsp; ○ model*</span></div>
 <div style="font-size:1.1rem;display:flex;justify-content:center;gap:.4rem 1.2rem;flex-wrap:wrap;margin-bottom:4px">
-<b id="c">--:--:--</b><span>CPU: @CPU@</span>
+<b id="c">--:--:--</b><span>CPU: @CPU@</span><span>CPU load: @CPULOAD@</span><span>RAM: @RAM@</span>
 <span class="tg@G_t@" data-k="t" style="color:#e53935">Temperatura: @T@</span>
 <span class="tg@G_h@" data-k="h" style="color:#1e88e5">Vlaznost: @H@</span>
 <span class="tg@G_rt@" data-k="rt" style="color:#fb8c00">ref Temperatura: @RT@*</span>
@@ -1280,6 +1313,8 @@ class H(BaseHTTPRequestHandler):
 
         subs = {
             "@CPU@": cpu_temp(),
+            "@CPULOAD@": cpu_load(),
+            "@RAM@": ram_used(),
             "@T@": f"{t:.1f} °C" if t is not None else "...",
             "@H@": f"{h:.1f} %" if h is not None else "...",
             "@RT@": f"{rt:.1f} °C" if rt is not None else "N/A",
