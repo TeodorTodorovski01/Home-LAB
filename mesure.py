@@ -5,7 +5,10 @@ from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from statistics import median
 from urllib.parse import parse_qs, urlparse
-import board, adafruit_dht
+try:
+    import board, adafruit_dht   # DHT11; missing on a laptop -> the DHT reader just keeps retrying
+except ImportError:
+    board = adafruit_dht = None
 try:
     import serial          # pyserial, needed for the SDS011 (sudo apt install python3-serial)
 except ImportError:
@@ -44,6 +47,13 @@ PM_MIN_OK = 2          # fewer valid measurements than this -> no point is logge
 PM_WARM_S = 30         # fan + laser warm-up before every measurement
 PM_SAMPLE_S = 10       # one measurement = average of the ~10 frames of 10 s (1 frame/s)
 SDS_PORT = os.environ.get("SDS_PORT")        # optional: force a port, e.g. /dev/ttyUSB0
+# ---------------- GPS (NEO-6M or any NMEA module) + map trips ----------------
+GPS_PORT = os.environ.get("GPS_PORT", "/dev/serial0")   # Pi GPIO UART; a USB GPS: set e.g. /dev/ttyUSB1
+GPS_BAUD = int(os.environ.get("GPS_BAUD", "9600"))      # NEO-6M default; some M8N/BN-220 use 38400
+GPS_REPLAY = os.environ.get("GPS_REPLAY")               # test: replay an NMEA file instead of a real port
+GPS_STALE_S = 5        # a fix older than this is not used for a map point
+TRIP_STEP_S = 10       # trip mode: one map point = average of the ~10 SDS frames of 10 s
+TRACK_DB = os.path.expanduser("~/track.sqlite3")
 FILE_PM = os.path.expanduser("~/history_pm.json")
 INCIDENT_DB = os.path.expanduser("~/incidents.sqlite3")
 INCIDENT_LABELS = ("general_pollution", "cleaning", "smoking", "fire")
@@ -103,6 +113,9 @@ off_pm = []            # [ts, pm2.5, pm10]  official station points, either valu
 mod_pm = []            # [ts, pm2.5, pm10]  model points, either value may be None
 ref_pm = {"ts": None, "note": ""}
 sds_state = {"msg": "starting..."}
+gps = {"ts": None, "lat": None, "lon": None, "kmh": None, "sats": None, "hdop": None, "msg": "starting..."}
+trip = {"id": None}    # id = start time of the running trip, None = station mode
+trip_on = threading.Event()   # set while a trip runs; also wakes the SDS reader out of its long waits
 last_save_pm = [0.0]
 
 def load():
@@ -676,8 +689,8 @@ def pm_cycle(s, fresh):
     vals, bad = [], 0
     for i in range(PM_N):
         wait = t0 + i * PM_LOG_S / PM_N - time.time()
-        if wait > 0:
-            time.sleep(wait)
+        if wait > 0 and trip_on.wait(wait):
+            break                                   # trip started: stop the station cycle early
         r = sds_measure(s, PM_WARM_S * 2 if fresh and i == 0 else PM_WARM_S)
         if r:
             vals.append(r)
@@ -695,7 +708,7 @@ def find_port():
     if SDS_PORT:
         return SDS_PORT if os.path.exists(SDS_PORT) else None
     for pat in ("/dev/serial/by-id/*1a86*", "/dev/ttyUSB*", "/dev/ttyACM*"):   # 1a86 = CH340 chip of the SDS011 adapter
-        found = sorted(glob.glob(pat))
+        found = [p for p in sorted(glob.glob(pat)) if os.path.realpath(p) != os.path.realpath(GPS_PORT)]
         if found:
             return found[0]
     return None
@@ -708,7 +721,7 @@ def pm_reader():
     fresh = True                              # first reading after (re)connect: warm up twice as long
     while True:
         t0 = time.time()
-        ok = False
+        ok = err = False
         try:
             if s is None:
                 port = find_port()
@@ -718,7 +731,10 @@ def pm_reader():
                     s = serial.Serial(port, 9600, timeout=2)
                     sds_state["msg"] = "SDS011 found on " + port
                     fresh = True
-            if s is not None:
+            if s is not None and trip_on.is_set():
+                trip_run(s)                       # returns when the trip is stopped
+                ok = True
+            elif s is not None:
                 r = pm_cycle(s, fresh)
                 fresh = False
                 if r:
@@ -729,13 +745,197 @@ def pm_reader():
                     sds_state["msg"] = "SDS011: port open but too few valid measurements"
         except Exception as e:
             sds_state["msg"] = "SDS011 error: %s" % e
-        if not ok and s is not None:
+            err = True
+        if s is not None and (err or not (ok or trip_on.is_set())):   # keep the port if a trip cut the cycle short
             try:
                 s.close()
             except Exception:
                 pass
             s = None
-        time.sleep(max(1, PM_LOG_S - (time.time() - t0)) if ok else 15)
+        if s is None:
+            time.sleep(15)
+        else:
+            trip_on.wait(max(1, PM_LOG_S - (time.time() - t0)) if ok else 15)
+
+# ---------------- GPS reader + trip mode (map) ----------------
+def nmea_parse(line):
+    """one NMEA sentence -> {'lat','lon','kmh'} from RMC (all None = no fix yet), {'sats','hdop'} from GGA,
+    None for anything else or a bad checksum"""
+    m = re.match(r"\$(?:G[A-Z])(RMC|GGA),([^*]*)\*([0-9A-Fa-f]{2})\s*$", line)
+    if not m:
+        return None
+    cs = 0
+    for c in line[1:line.index("*")]:
+        cs ^= ord(c)
+    if cs != int(m.group(3), 16):
+        return None
+    f = m.group(2).split(",")
+
+    def deg(v, hemi):                          # NMEA ddmm.mmmm -> decimal degrees
+        d = float(v)
+        x = int(d // 100) + (d % 100) / 60
+        return round(-x if hemi in "SW" else x, 6)
+    try:
+        if m.group(1) == "RMC":
+            if f[1] != "A":
+                return {"lat": None, "lon": None, "kmh": None}
+            return {"lat": deg(f[2], f[3]), "lon": deg(f[4], f[5]), "kmh": round(float(f[6] or 0) * 1.852, 1)}
+        return {"sats": int(f[6] or 0), "hdop": float(f[7]) if f[7] else None}
+    except (ValueError, IndexError):
+        return None
+
+def gps_reader():
+    while True:
+        try:
+            if GPS_REPLAY:
+                src = open(GPS_REPLAY, "rb")
+            elif serial is None:
+                gps["msg"] = "pyserial missing: sudo apt install python3-serial"
+                return
+            elif not os.path.exists(GPS_PORT):
+                gps["msg"] = "no GPS on %s (checking every 15 s)" % GPS_PORT
+                time.sleep(15)
+                continue
+            else:
+                src = serial.Serial(GPS_PORT, GPS_BAUD, timeout=3)
+            with src:
+                gps["msg"] = "GPS on %s, no valid data yet (wrong baud rate?)" % (GPS_REPLAY or GPS_PORT)
+                while True:
+                    line = src.readline()
+                    if not line:
+                        if GPS_REPLAY:
+                            break                      # replay: start the file again
+                        raise IOError("GPS sends nothing")
+                    d = nmea_parse(line.decode("ascii", "replace"))
+                    if d is None:
+                        continue
+                    if "lat" in d:
+                        d["ts"] = time.time() if d["lat"] is not None else None
+                        d["msg"] = "fix" if d["lat"] is not None else "no fix yet (needs open sky, cold start takes minutes)"
+                    with lock:
+                        gps.update(d)
+                    if GPS_REPLAY and "lat" in d:
+                        time.sleep(1)                  # real modules send one RMC per second
+        except Exception as e:
+            gps["msg"] = "GPS error: %s" % e
+            time.sleep(15)
+
+def init_track():
+    with sqlite3.connect(TRACK_DB) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS track (trip INTEGER, ts REAL, lat REAL, lon REAL, kmh REAL,"
+                   " sats INTEGER, hdop REAL, pm25 REAL, pm10 REAL, t REAL, rh REAL)")
+        db.execute("CREATE INDEX IF NOT EXISTS track_trip ON track (trip, ts)")
+
+def gps_fresh(g, at):
+    return g["ts"] is not None and abs(at - g["ts"]) <= GPS_STALE_S
+
+def trip_run(s):
+    """trip mode: SDS011 stays on, every TRIP_STEP_S one map point tagged with the GPS fix from mid-window.
+    Station history and incident detection get nothing from a trip (moving data would fake incidents)."""
+    s.write(sds_cmd(0x06, 1, 1))                  # work mode
+    time.sleep(1)
+    s.write(sds_cmd(0x02, 1, 0))                  # active reporting, 1 frame/s
+    sds_state["msg"] = "trip: SDS011 warming up"
+    time.sleep(PM_WARM_S)
+    s.reset_input_buffer()
+    try:
+        while trip_on.is_set():
+            vals, fix, t0 = [], None, time.time()
+            mid = t0 + TRIP_STEP_S / 2
+            while time.time() < t0 + TRIP_STEP_S:
+                r = sds_frame(s)
+                if r:
+                    vals.append(r)
+                if fix is None and time.time() >= mid:
+                    with lock:
+                        fix = dict(gps)
+            if not vals:
+                raise IOError("no SDS011 frames in trip mode")
+            p25, p10 = mean2(vals)
+            set_live_pm(p25, p10)
+            with lock:
+                tid, t, h = trip["id"], live["t"], live["h"]
+                fix = fix or dict(gps)
+            if tid is None:
+                break
+            if not gps_fresh(fix, mid):
+                sds_state["msg"] = "trip: PM2.5 %.1f but no GPS fix, point not mapped" % p25
+                continue
+            with sqlite3.connect(TRACK_DB) as db:
+                db.execute("INSERT INTO track VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                           (tid, mid, fix["lat"], fix["lon"], fix["kmh"], fix["sats"], fix["hdop"], p25, p10, t, h))
+            sds_state["msg"] = "trip: mapped PM2.5 %.1f (%d frames)" % (p25, len(vals))
+    finally:
+        try:
+            s.write(sds_cmd(0x06, 1, 0))          # sleep mode, back to station cycle
+        except Exception:
+            pass
+
+def track_data(want, since):
+    with lock:
+        active, g, sds = trip["id"], dict(gps), sds_state["msg"]
+    with sqlite3.connect(TRACK_DB) as db:
+        trips = [r[0] for r in db.execute("SELECT trip FROM track GROUP BY trip ORDER BY trip DESC LIMIT 50")]
+        if active and active not in trips:
+            trips.insert(0, active)
+        tid = want or active or (trips[0] if trips else None)
+        pts = db.execute("SELECT ts, lat, lon, pm25, pm10, t, rh, kmh FROM track WHERE trip = ? AND ts > ?"
+                         " ORDER BY ts", (tid, since)).fetchall()
+    return {"trip": tid, "active": active, "trips": trips, "points": pts,
+            "gps": g, "fresh": gps_fresh(g, time.time()), "sds": sds}
+
+MAP_HTML = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>PM map</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+ integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+ integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<style>html,body{margin:0;height:100%;font-family:system-ui,sans-serif}#m{position:absolute;inset:0}
+#bar{position:absolute;z-index:1000;top:8px;left:54px;right:8px;background:#fffe;padding:6px 8px;border-radius:6px;
+font-size:14px;display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center}#bar form{margin:0}
+#bar button,#bar select{font-size:15px;padding:4px 10px}.lg i{display:inline-block;width:10px;height:10px;border-radius:50%;margin:0 2px 0 6px}</style>
+</head><body><div id="m"></div>
+<div id="bar"><form method="post" action="/map/start" id="fs" hidden><button>&#9654; Start trip</button></form>
+<form method="post" action="/map/stop" id="fe" hidden><button>&#9632; Stop trip</button></form>
+<select id="sel" aria-label="trip"></select><label><input type="checkbox" id="fol" checked> follow me</label>
+<span id="st">loading...</span><span class="lg" id="lg"></span><a href="/">dashboard</a></div>
+<script>
+const $=id=>document.getElementById(id);
+// PM2.5 bands and colours of the (2021) European Air Quality Index
+const BANDS=[[10,"#50f0e6"],[20,"#50ccaa"],[25,"#f0e641"],[50,"#ff5050"],[75,"#960032"],[1e9,"#7d2181"]];
+const col=v=>BANDS.find(b=>v<b[0])[1];
+$("lg").innerHTML="PM2.5 &micro;g/m&sup3;:"+BANDS.map((b,i)=>`<i style="background:${b[1]}"></i>${i?BANDS[i-1][0]:0}${b[0]<1e9?"-"+b[0]:"+"}`).join("");
+const map=L.map("m").setView([@LAT@,@LON@],13);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,
+ attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'}).addTo(map);
+const dots=L.featureGroup().addTo(map), me=L.circleMarker([0,0],{radius:9,color:"#1565c0",weight:3,fill:false});
+let shown, since=0, fitted=false;
+$("sel").onchange=()=>{shown=undefined};
+async function tick(){
+ const want=$("sel").value;
+ if(shown===undefined){dots.clearLayers();since=0;fitted=false}
+ const d=await (await fetch(`/map/data?trip=${want}&since=${since}`)).json();
+ if(shown!==undefined&&d.trip!==shown){shown=undefined;return tick()}   // a new trip took over the live view
+ shown=d.trip;
+ const opts='<option value="">live / latest trip</option>'+d.trips.map(t=>
+  `<option value="${t}">${new Date(t*1000).toLocaleString()}${t===d.active?" (running)":""}</option>`).join("");
+ if($("sel").dataset.o!==opts){$("sel").innerHTML=opts;$("sel").value=want;$("sel").dataset.o=opts}
+ for(const [ts,lat,lon,p25,p10,t,rh,kmh] of d.points){
+  L.circleMarker([lat,lon],{radius:7,stroke:false,fillColor:col(p25),fillOpacity:.85}).bindTooltip(
+   `${new Date(ts*1000).toLocaleTimeString()}<br>PM2.5 ${p25} &middot; PM10 ${p10} &micro;g/m&sup3;`+
+   (t!=null?`<br>${t} &deg;C &middot; ${rh}% RH`:"")+(rh>70?"<br>RH over 70%: SDS011 reads too high":"")+
+   (kmh!=null?`<br>${kmh} km/h`:"")).addTo(dots);
+  since=ts;
+ }
+ const g=d.gps, live=d.trip!==null&&d.trip===d.active;
+ if(g.lat!=null&&d.fresh){me.setLatLng([g.lat,g.lon]).addTo(map);if(live&&$("fol").checked)map.panTo([g.lat,g.lon])}
+ else me.remove();
+ if(!fitted&&dots.getLayers().length&&!(live&&$("fol").checked)){map.fitBounds(dots.getBounds().pad(.2));fitted=true}
+ $("st").textContent=(d.active?"trip running":"station mode")+" | GPS: "+(d.fresh?`fix, ${g.sats??"?"} sats`:g.msg)+" | "+d.sds;
+ $("fs").hidden=!!d.active;$("fe").hidden=!d.active;
+}
+(async function loop(){try{await tick()}catch(e){$("st").textContent="Pi not reachable: "+e}setTimeout(loop,5000)})();
+</script></body></html>""".replace("@LAT@", str(LAT)).replace("@LON@", str(LON))
 
 # ---------------- reference weather ----------------
 def fetch_ref():
@@ -1107,7 +1307,7 @@ svg.chart{touch-action:pan-y;-webkit-user-select:none;user-select:none}
 <div id="main">
 <div class="ctl"><span>Window:</span>
 <button data-w="1" class="@B1@">1 h</button><button data-w="2" class="@B2@">2 h</button><button data-w="4" class="@B4@">4 h</button>
-<a href="/incidents">Incident log</a>
+<a href="/incidents">Incident log</a> <a href="/map">Map</a>
 <span class="hint">click a coloured value to hide / show its line &nbsp;·&nbsp; hover or tap any dot for details &nbsp;·&nbsp; ● measured &nbsp; ○ model*</span></div>
 <div style="font-size:1.1rem;display:flex;justify-content:center;gap:.4rem 1.2rem;flex-wrap:wrap;margin-bottom:4px">
 <b id="c">--:--:--</b><span>CPU: @CPU@</span><span>CPU load: @CPULOAD@</span><span>RAM: @RAM@</span>
@@ -1268,6 +1468,17 @@ class H(BaseHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
+        if u.path == "/map":
+            return self.send_body(MAP_HTML.encode(), "text/html; charset=utf-8")
+        if u.path == "/map/data":
+            q = parse_qs(u.query)
+            try:
+                want = int(q.get("trip", [""])[0] or 0) or None
+                since = float(q.get("since", ["0"])[0] or 0)
+            except ValueError:
+                self.send_error(400)
+                return
+            return self.send_body(json.dumps(track_data(want, since)).encode(), "application/json")
         if u.path == "/incidents":
             body = incident_page().encode()
             self.send_response(200)
@@ -1357,8 +1568,28 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_body(self, body, ctype):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         path = urlparse(self.path).path
+        if path in ("/map/start", "/map/stop"):
+            with lock:
+                if path == "/map/start" and trip["id"] is None:
+                    trip["id"] = int(time.time())
+                    trip_on.set()
+                elif path == "/map/stop":
+                    trip["id"] = None
+                    trip_on.clear()
+            self.send_response(303)
+            self.send_header("Location", "/map")
+            self.end_headers()
+            return
         if path not in ("/incidents/add", "/incidents/label"):
             self.send_error(404)
             return
@@ -1399,7 +1630,9 @@ class H(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     load()
     init_incidents()
+    init_track()
     detect_logged_incidents()
+    threading.Thread(target=gps_reader, daemon=True).start()
     threading.Thread(target=reader, daemon=True).start()
     threading.Thread(target=ref_loop, daemon=True).start()
     threading.Thread(target=pm_reader, daemon=True).start()

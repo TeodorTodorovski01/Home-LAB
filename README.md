@@ -285,3 +285,18 @@ python ~/clock.py
 
 Keep a backup of `~/incidents.sqlite3` if you want to preserve labels and
 incident history across SD-card failure or replacement.
+
+## GPS map (branch `gps-map`)
+
+Add a NEO-6M (or any NMEA GPS) to map PM while you walk or drive. Open `/map`, press **Start trip**:
+the SDS011 then measures continuously and every 10 s a dot, coloured by PM2.5, lands on the live map.
+Station history and incidents ignore trip data. Points are stored in `~/track.sqlite3`.
+
+Wiring (Pi GPIO UART, recommended): GPS VCC -> 5V (pin 2) or 3.3V (pin 1), GND -> pin 6,
+GPS TX -> Pi RXD (GPIO15, pin 10), GPS RX -> Pi TXD (GPIO14, pin 8). Then enable the UART:
+`sudo raspi-config` -> Interface Options -> Serial Port -> login shell **No**, hardware **Yes**, reboot.
+
+A USB GPS works too: `GPS_PORT=/dev/serial/by-id/...` (and set `SDS_PORT` if both use a CH340 chip).
+Other options: `GPS_BAUD` (default 9600). In the field: Pi on a power bank, joined to your phone's
+hotspot; open the map through Tailscale or the hotspot IP. Map tiles come from OpenStreetMap,
+so the phone needs internet. Tests: `python3 tests/test_gps.py` (see `docs/TESTING.md`).
