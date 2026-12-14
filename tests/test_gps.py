@@ -80,6 +80,24 @@ def test_trip_run():
     d = clock.track_data(None, 0)
     assert d["trip"] == 1000 and d["trips"] == [1000] and len(d["points"]) == len(rows)
 
+def test_trip_uses_hand_point():
+    clock.TRACK_DB = os.path.join(tempfile.mkdtemp(), "track.sqlite3")
+    clock.POINT_FILE = os.path.join(os.path.dirname(clock.TRACK_DB), "gps_point.json")
+    open(clock.POINT_FILE, "w").write('{"lat": 41.99, "lon": 21.43}')
+    clock.init_track()                                     # loads the saved point
+    clock.gps["ts"] = None                                 # no GPS at all
+    clock.trip["id"] = 2000
+    clock.trip_on.set()
+    t = threading.Thread(target=clock.trip_run, args=(FakeSDS(),))
+    t.start()
+    time.sleep(2.2)                                        # 1 s of it is the wake-up pause in trip_run
+    clock.trip_on.clear()
+    clock.trip["id"] = None
+    t.join(5)
+    rows = sqlite3.connect(clock.TRACK_DB).execute("SELECT trip, lat, lon, kmh FROM track").fetchall()
+    assert rows and all(r == (2000, 41.99, 21.43, None) for r in rows), (rows, clock.sds_state, clock.point)
+    clock.point.update(lat=None, lon=None)
+
 def test_find_port_skips_gps():
     real = clock.glob.glob
     clock.glob.glob = lambda pat: ["/dev/ttyUSB0", "/dev/ttyUSB1"] if pat == "/dev/ttyUSB*" else []

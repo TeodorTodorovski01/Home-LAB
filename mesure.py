@@ -54,6 +54,7 @@ GPS_REPLAY = os.environ.get("GPS_REPLAY")               # test: replay an NMEA f
 GPS_STALE_S = 5        # a fix older than this is not used for a map point
 TRIP_STEP_S = 10       # trip mode: one map point = average of the ~10 SDS frames of 10 s
 TRACK_DB = os.path.expanduser("~/track.sqlite3")
+POINT_FILE = os.path.expanduser("~/gps_point.json")    # point set by hand on /map, used while there is no GPS fix
 FILE_PM = os.path.expanduser("~/history_pm.json")
 INCIDENT_DB = os.path.expanduser("~/incidents.sqlite3")
 INCIDENT_LABELS = ("general_pollution", "cleaning", "smoking", "fire")
@@ -114,6 +115,7 @@ mod_pm = []            # [ts, pm2.5, pm10]  model points, either value may be No
 ref_pm = {"ts": None, "note": ""}
 sds_state = {"msg": "starting..."}
 gps = {"ts": None, "lat": None, "lon": None, "kmh": None, "sats": None, "hdop": None, "msg": "starting..."}
+point = {"lat": None, "lon": None}
 trip = {"id": None}    # id = start time of the running trip, None = station mode
 trip_on = threading.Event()   # set while a trip runs; also wakes the SDS reader out of its long waits
 last_save_pm = [0.0]
@@ -825,9 +827,22 @@ def init_track():
         db.execute("CREATE TABLE IF NOT EXISTS track (trip INTEGER, ts REAL, lat REAL, lon REAL, kmh REAL,"
                    " sats INTEGER, hdop REAL, pm25 REAL, pm10 REAL, t REAL, rh REAL)")
         db.execute("CREATE INDEX IF NOT EXISTS track_trip ON track (trip, ts)")
+    try:
+        with open(POINT_FILE) as f:
+            point.update(json.load(f))
+    except (OSError, ValueError):
+        pass
 
 def gps_fresh(g, at):
     return g["ts"] is not None and abs(at - g["ts"]) <= GPS_STALE_S
+
+def current_fix(at):
+    """call with lock held: the GPS fix if fresh, else the hand-set point, else None"""
+    if gps_fresh(gps, at):
+        return dict(gps)
+    if point["lat"] is not None:
+        return {"lat": point["lat"], "lon": point["lon"], "kmh": None, "sats": None, "hdop": None}
+    return None
 
 def trip_run(s):
     """trip mode: SDS011 stays on, every TRIP_STEP_S one map point tagged with the GPS fix from mid-window.
@@ -840,25 +855,26 @@ def trip_run(s):
     s.reset_input_buffer()
     try:
         while trip_on.is_set():
-            vals, fix, t0 = [], None, time.time()
+            vals, fix, got, t0 = [], None, False, time.time()
             mid = t0 + TRIP_STEP_S / 2
             while time.time() < t0 + TRIP_STEP_S:
                 r = sds_frame(s)
                 if r:
                     vals.append(r)
-                if fix is None and time.time() >= mid:
+                if not got and time.time() >= mid:
                     with lock:
-                        fix = dict(gps)
+                        fix, got = current_fix(mid), True
             if not vals:
                 raise IOError("no SDS011 frames in trip mode")
             p25, p10 = mean2(vals)
             set_live_pm(p25, p10)
             with lock:
                 tid, t, h = trip["id"], live["t"], live["h"]
-                fix = fix or dict(gps)
+                if not got:
+                    fix = current_fix(mid)
             if tid is None:
                 break
-            if not gps_fresh(fix, mid):
+            if fix is None:
                 sds_state["msg"] = "trip: PM2.5 %.1f but no GPS fix, point not mapped" % p25
                 continue
             with sqlite3.connect(TRACK_DB) as db:
@@ -873,7 +889,7 @@ def trip_run(s):
 
 def track_data(want, since):
     with lock:
-        active, g, sds = trip["id"], dict(gps), sds_state["msg"]
+        active, g, sds, pt = trip["id"], dict(gps), sds_state["msg"], dict(point)
     with sqlite3.connect(TRACK_DB) as db:
         trips = [r[0] for r in db.execute("SELECT trip FROM track GROUP BY trip ORDER BY trip DESC LIMIT 50")]
         if active and active not in trips:
@@ -882,7 +898,7 @@ def track_data(want, since):
         pts = db.execute("SELECT ts, lat, lon, pm25, pm10, t, rh, kmh FROM track WHERE trip = ? AND ts > ?"
                          " ORDER BY ts", (tid, since)).fetchall()
     return {"trip": tid, "active": active, "trips": trips, "points": pts,
-            "gps": g, "fresh": gps_fresh(g, time.time()), "sds": sds}
+            "gps": g, "fresh": gps_fresh(g, time.time()), "point": pt, "sds": sds}
 
 MAP_HTML = """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>PM map</title>
@@ -897,6 +913,7 @@ font-size:14px;display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center}#bar 
 </head><body><div id="m"></div>
 <div id="bar"><form method="post" action="/map/start" id="fs" hidden><button>&#9654; Start trip</button></form>
 <form method="post" action="/map/stop" id="fe" hidden><button>&#9632; Stop trip</button></form>
+<button id="setp" type="button">Set point</button><button id="clrp" type="button" hidden>Clear point</button>
 <select id="sel" aria-label="trip"></select><label><input type="checkbox" id="fol" checked> follow me</label>
 <span id="st">loading...</span><span class="lg" id="lg"></span><a href="/">dashboard</a></div>
 <script>
@@ -909,7 +926,13 @@ const map=L.map("m").setView([@LAT@,@LON@],13);
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",{maxZoom:19,
  attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'}).addTo(map);
 const dots=L.featureGroup().addTo(map), me=L.circleMarker([0,0],{radius:9,color:"#1565c0",weight:3,fill:false});
-let shown, since=0, fitted=false;
+const pin=L.circleMarker([0,0],{radius:9,color:"#ef6c00",weight:3,dashArray:"4 3",fill:false}).bindTooltip("point set by hand");
+let shown, since=0, fitted=false, picking=false;
+const setPoint=body=>fetch("/map/point",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body}).then(tick);
+$("setp").onclick=()=>{picking=!picking;$("setp").textContent=picking?"Tap the map...":"Set point"};
+$("clrp").onclick=()=>setPoint("lat=&lon=");
+map.on("click",e=>{if(!picking)return;picking=false;$("setp").textContent="Set point";
+ setPoint(`lat=${e.latlng.lat.toFixed(6)}&lon=${e.latlng.lng.toFixed(6)}`)});
 $("sel").onchange=()=>{shown=undefined};
 async function tick(){
  const want=$("sel").value;
@@ -928,10 +951,13 @@ async function tick(){
   since=ts;
  }
  const g=d.gps, live=d.trip!==null&&d.trip===d.active;
- if(g.lat!=null&&d.fresh){me.setLatLng([g.lat,g.lon]).addTo(map);if(live&&$("fol").checked)map.panTo([g.lat,g.lon])}
- else me.remove();
+ const pt=d.point, here=g.lat!=null&&d.fresh?[g.lat,g.lon]:pt.lat!=null?[pt.lat,pt.lon]:null;
+ if(g.lat!=null&&d.fresh)me.setLatLng(here).addTo(map);else me.remove();
+ if(pt.lat!=null)pin.setLatLng([pt.lat,pt.lon]).addTo(map);else pin.remove();
+ $("clrp").hidden=pt.lat==null;
+ if(here&&live&&$("fol").checked)map.panTo(here);
  if(!fitted&&dots.getLayers().length&&!(live&&$("fol").checked)){map.fitBounds(dots.getBounds().pad(.2));fitted=true}
- $("st").textContent=(d.active?"trip running":"station mode")+" | GPS: "+(d.fresh?`fix, ${g.sats??"?"} sats`:g.msg)+" | "+d.sds;
+ $("st").textContent=(d.active?"trip running":"station mode")+" | GPS: "+(d.fresh?`fix, ${g.sats??"?"} sats`:(pt.lat!=null?"using point set by hand | ":"")+g.msg)+" | "+d.sds;
  $("fs").hidden=!!d.active;$("fe").hidden=!d.active;
 }
 (async function loop(){try{await tick()}catch(e){$("st").textContent="Pi not reachable: "+e}setTimeout(loop,5000)})();
@@ -1588,6 +1614,28 @@ class H(BaseHTTPRequestHandler):
                     trip_on.clear()
             self.send_response(303)
             self.send_header("Location", "/map")
+            self.end_headers()
+            return
+        if path == "/map/point":                  # lat=&lon= (both empty = forget the point)
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 200:
+                    raise ValueError("bad size")
+                form = parse_qs(self.rfile.read(length).decode("ascii"), keep_blank_values=True)
+                la, lo = form.get("lat", [""])[0], form.get("lon", [""])[0]
+                new = {"lat": None, "lon": None}
+                if la or lo:
+                    new = {"lat": float(la), "lon": float(lo)}
+                    if not (-90 <= new["lat"] <= 90 and -180 <= new["lon"] <= 180):
+                        raise ValueError("out of range")
+            except (ValueError, UnicodeDecodeError) as exc:
+                self.send_error(400, str(exc))
+                return
+            with lock:
+                point.update(new)
+            with open(POINT_FILE, "w") as f:
+                json.dump(new, f)
+            self.send_response(204)
             self.end_headers()
             return
         if path not in ("/incidents/add", "/incidents/label"):
