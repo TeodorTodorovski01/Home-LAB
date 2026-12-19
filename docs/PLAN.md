@@ -1,6 +1,6 @@
 # Plan
 
-## gps-map branch: PM map from a moving Pi
+## GPS trip map (merged into main in 1.2.0, 2026-12-19)
 
 Goal: carry the Pi (power bank, phone hotspot), measure PM2.5/PM10 while walking or driving, and see
 each point live on a map coloured by PM2.5.
@@ -29,4 +29,4 @@ Not done (on purpose, add when needed):
 
 1. GPS module arrives: wire it, enable the UART (see README), check `/map` shows "GPS: fix".
 2. First real walk; compare the trip PM with the station reading at home at the start.
-3. Merge `gps-map` into `main` after the field test.
+3. Merged into `main` before the field test (owner's call, 2026-12-19); fix anything the first walk finds in a 1.2.x patch.

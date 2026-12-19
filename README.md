@@ -17,6 +17,13 @@ log with a local, example-based classifier.
   local sensor measurements.
 - Detects local PM events and stores them on the Pi. Detection and
   classification do not send sensor data to a cloud model.
+- Shows the Pi's CPU temperature, CPU load and RAM use live in the dashboard
+  header.
+- Keeps an append-only telemetry archive and can mirror it hourly to a private
+  GitHub repository.
+- Maps PM2.5/PM10 while you walk or drive: a GPS trip mode with a live map at
+  `/map`. Until a GPS is fitted, a point set by hand on the map stands in for
+  the position.
 
 ## Requirements
 
@@ -203,6 +210,8 @@ app:
 | `~/history_pm.json` | SDS011 and pollution reference history | Local PM readings: rolling five days; references: rolling four hours |
 | `~/telemetry_archive.jsonl` | Append-only local DHT11 and SDS011 readings, one JSON record per sample | Kept on the Pi until you remove or back up the file |
 | `~/incidents.sqlite3` | Incident readings, detection reason, and labels | Kept until you remove or back up the file |
+| `~/track.sqlite3` | GPS trip points (position, PM2.5, PM10) | Kept until you remove or back up the file |
+| `~/gps_point.json` | Point set by hand on `/map`, used while there is no GPS fix | Until you press **Clear point** on `/map` |
 | `~/.waqi_token` | Optional private WAQI token | Kept until you remove the file |
 
 The telemetry archive is appended immediately after each successful local
@@ -286,11 +295,16 @@ python ~/clock.py
 Keep a backup of `~/incidents.sqlite3` if you want to preserve labels and
 incident history across SD-card failure or replacement.
 
-## GPS map (branch `gps-map`)
+## GPS trip map
 
 Add a NEO-6M (or any NMEA GPS) to map PM while you walk or drive. Open `/map`, press **Start trip**:
 the SDS011 then measures continuously and every 10 s a dot, coloured by PM2.5, lands on the live map.
-Station history and incidents ignore trip data. Points are stored in `~/track.sqlite3`.
+Station history, incidents and the telemetry archive ignore trip data. Points are stored in `~/track.sqlite3`.
+The map polls `/map/data` every 5 s, follows your position and lists past trips.
+
+No GPS yet? Press **Set point** and tap the map to set a point by hand (orange dashed ring). It is saved
+in `~/gps_point.json` and used whenever there is no fresh GPS fix; **Clear point** forgets it. With no GPS and no
+point, trips are not mapped and the station works exactly as before.
 
 Wiring (Pi GPIO UART, recommended): GPS VCC -> 5V (pin 2) or 3.3V (pin 1), GND -> pin 6,
 GPS TX -> Pi RXD (GPIO15, pin 10), GPS RX -> Pi TXD (GPIO14, pin 8). Then enable the UART:
